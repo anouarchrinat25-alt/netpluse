@@ -22,4 +22,9 @@ class Device extends Model
     protected $casts = [
         'last_checked_at' => 'datetime',
     ];
+
+    public function alerts()
+    {
+        return $this->hasMany(Alert::class);
+    }
 }
