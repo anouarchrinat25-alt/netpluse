@@ -8,17 +8,23 @@
 </head>
 <body class="bg-light">
 <div class="container-fluid px-3 px-md-4 px-xl-5 py-3 py-md-4" style="max-width: 1400px;">
-    
+
     <!-- Header Responsive -->
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
-        <h1 class="h4 h3-md mb-0 fw-bold">NetPulse — Équipements Réseau</h1>
-        <span class="badge bg-dark px-3 py-2">Supervision Temps Réel</span>
+        <div>
+            <h1 class="h4 h3-md mb-0 fw-bold">NetPulse — Équipements Réseau</h1>
+            <small class="text-muted">Supervision Ping ICMP &amp; SNMPv2c</small>
+        </div>
+        <form action="{{ route('devices.poll') }}" method="POST">
+            @csrf
+            <button type="submit" class="btn btn-dark fw-semibold">
+                Scanner maintenant
+            </button>
+        </form>
     </div>
 
     @if(session('success'))
-        <div class="alert alert-success alert-dismissible fade show" role="alert">
-            {{ session('success') }}
-        </div>
+        <div class="alert alert-success">{{ session('success') }}</div>
     @endif
 
     @if($errors->any())
@@ -82,6 +88,8 @@
                         <th>Statut</th>
                         <th>Latence</th>
                         <th>CPU / RAM</th>
+                        <th>Uptime</th>
+                        <th>Dernier test</th>
                         <th class="text-end">Action</th>
                     </tr>
                 </thead>
@@ -105,6 +113,8 @@
                                 {{ $device->cpu_usage !== null ? $device->cpu_usage . '%' : '-' }} /
                                 {{ $device->ram_usage !== null ? $device->ram_usage . '%' : '-' }}
                             </td>
+                            <td class="small">{{ $device->uptime ?? '-' }}</td>
+                            <td class="small text-muted">{{ $device->last_checked_at ? $device->last_checked_at->diffForHumans() : 'Jamais' }}</td>
                             <td class="text-end">
                                 <form action="{{ route('devices.destroy', $device) }}" method="POST" class="d-inline">
                                     @csrf
@@ -115,7 +125,7 @@
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="7" class="text-center text-muted py-4">Aucun équipement enregistré.</td>
+                            <td colspan="9" class="text-center text-muted py-4">Aucun équipement enregistré.</td>
                         </tr>
                     @endforelse
                 </tbody>
@@ -140,7 +150,10 @@
                             <span class="badge bg-secondary">EN ATTENTE</span>
                         @endif
                     </div>
-                    <div class="d-flex justify-content-between align-items-center small text-muted border-top pt-2 mt-2">
+                    <div class="small text-muted mb-2">
+                        Uptime : <strong>{{ $device->uptime ?? '-' }}</strong> • {{ $device->last_checked_at ? $device->last_checked_at->diffForHumans() : 'Jamais' }}
+                    </div>
+                    <div class="d-flex justify-content-between align-items-center small text-muted border-top pt-2">
                         <span>Latence: <strong>{{ $device->latency_ms !== null ? $device->latency_ms . ' ms' : '-' }}</strong></span>
                         <span>CPU/RAM: <strong>{{ $device->cpu_usage ?? '-' }}% / {{ $device->ram_usage ?? '-' }}%</strong></span>
                         <form action="{{ route('devices.destroy', $device) }}" method="POST" class="d-inline">

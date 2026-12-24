@@ -18,4 +18,8 @@ class Device extends Model
         'uptime',
         'last_checked_at',
     ];
+
+    protected $casts = [
+        'last_checked_at' => 'datetime',
+    ];
 }

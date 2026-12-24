@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Device;
+use App\Services\NetworkMonitorService;
 use Illuminate\Http\Request;
 
 class DeviceController extends Controller
@@ -13,7 +14,7 @@ class DeviceController extends Controller
         return view('devices.index', compact('devices'));
     }
 
-    public function store(Request $request)
+    public function store(Request $request, NetworkMonitorService $monitor)
     {
         $validated = $request->validate([
             'name' => 'required|string|max:100',
@@ -22,10 +23,19 @@ class DeviceController extends Controller
             'snmp_community' => 'required|string|max:50',
         ]);
 
-        Device::create($validated);
+        $device = Device::create($validated);
+        $monitor->pollDevice($device);
 
         return redirect()->route('devices.index')
-            ->with('success', 'Équipement ajouté avec succès.');
+            ->with('success', 'Équipement ajouté et supervisé.');
+    }
+
+    public function poll(NetworkMonitorService $monitor)
+    {
+        $count = $monitor->pollAll();
+
+        return redirect()->route('devices.index')
+            ->with('success', "Scan terminé ({$count} équipement(s) mis à jour).");
     }
 
     public function destroy(Device $device)
