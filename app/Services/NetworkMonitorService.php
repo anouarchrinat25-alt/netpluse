@@ -1,246 +1,94 @@
 <?php
-
 namespace App\Services;
-
-use App\Models\Alert;
 use App\Models\Device;
+use App\Models\MonitorSetting;
+use App\Support\NetworkScope;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 
-class NetworkMonitorService
-{
-    public function pollDevice(Device $device): Device
-    {
-        $previousStatus = $device->status;
-        $pingResult = $this->ping($device->ip_address);
-
-        if (!$pingResult['reachable']) {
-            $device->update([
-                'status' => 'down',
-                'latency_ms' => null,
-                'cpu_usage' => null,
-                'ram_usage' => null,
-                'last_checked_at' => now(),
-            ]);
-
-            if ($previousStatus !== 'down') {
-                Alert::create([
-                    'device_id' => $device->id,
-                    'severity' => 'critical',
-                    'message' => "Panne détectée : {$device->name} ({$device->ip_address}) est hors ligne (DOWN).",
-                ]);
-            }
-
+class NetworkMonitorService {
+    public function __construct(private PingProbe $ping,private SnmpReader $snmp,private AlertService $alerts) {}
+    public static function rate(?string $previous,?string $current,float $seconds,?int $bits,?float $speed): ?float {
+        if ($previous===null || $current===null || $seconds<=0 || $seconds>3600 || !ctype_digit($previous) || !ctype_digit($current)) return null;
+        // A decreasing counter may be a reset; do not invent traffic.
+        $previous=ltrim($previous,'0')?:'0'; $current=ltrim($current,'0')?:'0';
+        if (strlen($current)<strlen($previous) || (strlen($current)===strlen($previous) && strcmp($current,$previous)<0)) return null;
+        $previous=str_pad($previous,strlen($current),'0',STR_PAD_LEFT);
+        $borrow=0;$difference='';
+        for($i=strlen($current)-1;$i>=0;$i--){
+            $digit=(int)$current[$i]-(int)$previous[$i]-$borrow;
+            $borrow=$digit<0?1:0;
+            $difference=(string)($digit<0?$digit+10:$digit).$difference;
+        }
+        // 32-bit counters cannot provide an unambiguous rate if a full wrap could happen.
+        if (!in_array($bits,[32,64],true)) return null;
+        if ($bits===32 && (!$speed || $speed*$seconds/8>=4294967296)) return null;
+        $rate=(float)$difference*8/$seconds;
+        return ($speed && $rate>$speed*1.05) ? null : max(0,$rate);
+    }
+    public function pollDevice(Device $device): Device {
+        $lock=Cache::lock('netpulse:device:'.$device->id,180);
+        if (!$lock->get()) return $device;
+        try {
+            $fresh=$device->fresh();
+            if (!$fresh) return $device;
+            $device=$fresh;
+            // Virtual equipment never reaches any real ICMP/SNMP probe.
+            if ($device->is_virtual) return (new VirtualDeviceSimulator($this->alerts))->poll($device);
+            if (!NetworkScope::allows($device->ip_address)) return $device;
+            $prefs=$device->effectivePreferences(MonitorSetting::preferences());
+            $interval=(int)($device->poll_interval??$prefs['poll_interval']);
+            $ping=$this->ping->probe($device->ip_address,3,$interval===2);
+            try { $snmp=$this->snmp->collect($device); }
+            catch (\Throwable $e) { \Illuminate\Support\Facades\Log::warning('NetPulse : lecture SNMP échouée pour équipement '.$device->id); $snmp=['status'=>'error','cpu_usage'=>null,'ram_usage'=>null,'uptime'=>null,'interfaces'=>[]]; }
+            $quality=($ping['packet_loss']!==null && $ping['packet_loss'] >= $prefs['loss_warning']) ||
+                ($ping['latency_ms']!==null && $ping['latency_ms'] >= $prefs['latency_warning']) ||
+                ($ping['jitter_ms']!==null && $ping['jitter_ms'] >= $prefs['jitter_warning']);
+            $status=$ping['reachable'] ? ($quality?'degraded':'up') : ($snmp['status']==='ok'?'degraded':($ping['known']?'down':'unknown'));
+            $now=now();
+            DB::transaction(function () use ($device,$prefs,$ping,$snmp,$status,$now) {
+                $metrics=['status'=>$status,'latency_ms'=>$ping['latency_ms'],'packet_loss'=>$ping['packet_loss'],'jitter_ms'=>$ping['jitter_ms'],'cpu_usage'=>$snmp['cpu_usage'],'ram_usage'=>$snmp['ram_usage']];
+                $ticks=$snmp['uptime_ticks']??null;
+                $reset=$ticks!==null && $device->snmp_uptime_ticks!==null && $ticks<$device->snmp_uptime_ticks;
+                $observed=$device->last_checked_at ? max(0,$now->getTimestamp()-$device->last_checked_at->getTimestamp()) : null;
+                $device->update($metrics+['snmp_status'=>$snmp['status'],'uptime'=>$snmp['uptime'],'last_checked_at'=>$now,'observed_interval_seconds'=>$observed,'snmp_uptime_ticks'=>$ticks]);
+                $device->measurements()->create($metrics+['measured_at'=>$now,'generation'=>$device->monitor_generation??1]);
+                if ($device->inMaintenance()) DB::table('alert_candidates')->where('device_id',$device->id)->delete();
+                if ($status==='down') $this->alerts->update($device,'availability','critical',"{$device->name} ({$device->ip_address}) ne répond pas.");
+                elseif (in_array($status,['up','degraded'])) $this->alerts->update($device,'availability',null,"{$device->name} est accessible.");
+                else $this->alerts->missing($device,'availability');
+                foreach ([['cpu',$metrics['cpu_usage'],'CPU','%'],['ram',$metrics['ram_usage'],'RAM','%'],['latency',$metrics['latency_ms'],'Latence','ms'],['loss',$metrics['packet_loss'],'Perte','%'],['jitter',$metrics['jitter_ms'],'Jitter','ms']] as [$key,$value,$label,$unit]) {
+                    $this->alerts->threshold($device,$key,$value===null?null:(float)$value,$prefs,$label,$unit);
+                }
+                if ($snmp['status']==='ok') $this->saveInterfaces($device,$snmp['interfaces'],$prefs,$now,$reset);
+                // Missing interfaces / failed SNMP must not retain a current rate.
+                $seen=array_column($snmp['interfaces'],'if_index');
+                $missing=$device->currentInterfaces()->whereNotIn('if_index',$seen);
+                foreach ($missing->get() as $interface) {
+                    $interface->update(['status'=>'unknown','in_octets'=>null,'out_octets'=>null,'in_bps'=>null,'out_bps'=>null,'sampled_at'=>null]);
+                    $this->alerts->missing($device,'bandwidth_'.$interface->id);
+                }
+            });
             return $device;
-        }
-
-        $snmpData = $this->pollSnmp($device->ip_address, $device->snmp_community);
-
-        $device->update([
-            'status' => 'up',
-            'latency_ms' => $pingResult['latency_ms'],
-            'cpu_usage' => $snmpData['cpu_usage'],
-            'ram_usage' => $snmpData['ram_usage'],
-            'uptime' => $snmpData['uptime'],
-            'last_checked_at' => now(),
-        ]);
-
-        if ($previousStatus === 'down') {
-            Alert::create([
-                'device_id' => $device->id,
-                'severity' => 'info',
-                'message' => "Rétablissement : {$device->name} ({$device->ip_address}) est de nouveau en ligne ({$pingResult['latency_ms']} ms).",
-            ]);
-        }
-
-        $this->checkResourceThresholds($device, $snmpData['cpu_usage'], $snmpData['ram_usage']);
-
-        return $device;
+        } finally { $lock->release(); }
     }
-
-    public function pollAll(): int
-    {
-        $devices = Device::all();
-        foreach ($devices as $device) {
-            $this->pollDevice($device);
+    private function saveInterfaces(Device $device,array $interfaces,array $prefs,$now,bool $reset): void {
+        foreach ($interfaces as $data) {
+            $interface=$device->interfaces()->firstOrNew(['if_index'=>$data['if_index']]);
+            $seconds=$interface->sampled_at ? $now->getTimestamp()-$interface->sampled_at->getTimestamp():0;
+            $same=!$reset && $interface->status==='up' && (int)$interface->counter_bits===(int)$data['counter_bits']
+                && (int)$interface->generation===($device->monitor_generation??1)
+                && $interface->name===$data['name']
+                && (float)$interface->speed_bps===(float)$data['speed_bps']
+                && (string)$interface->discontinuity_ticks===(string)($data['discontinuity_ticks']??null);
+            $speed=$data['speed_bps'];
+            $in=$same?self::rate($interface->in_octets,$data['in_octets'],$seconds,$data['counter_bits'],$speed):null;
+            $out=$same?self::rate($interface->out_octets,$data['out_octets'],$seconds,$data['counter_bits'],$speed):null;
+            if ($data['status']!=='up') { $in=null; $out=null; }
+            $interface->fill($data+['generation'=>$device->monitor_generation??1,'in_bps'=>$in,'out_bps'=>$out,'sampled_at'=>$now])->save();
+            $interface->samples()->create(['generation'=>$device->monitor_generation??1,'in_bps'=>$in,'out_bps'=>$out,'speed_bps'=>$speed,'status'=>$data['status'],'measured_at'=>$now]);
+            $util=$speed>0 && $in!==null && $out!==null ? max($in,$out)/$speed*100 : null;
+            $this->alerts->threshold($device,'bandwidth',$util,$prefs,'Utilisation '.$interface->name,'%', 'bandwidth_'.$interface->id);
         }
-
-        return $devices->count();
-    }
-
-    private function checkResourceThresholds(Device $device, ?int $cpu, ?int $ram): void
-    {
-        if ($cpu !== null && $cpu >= 85) {
-            $recent = Alert::where('device_id', $device->id)
-                ->where('severity', 'warning')
-                ->where('message', 'like', '%CPU%')
-                ->where('created_at', '>=', now()->subMinutes(10))
-                ->exists();
-
-            if (!$recent) {
-                Alert::create([
-                    'device_id' => $device->id,
-                    'severity' => 'warning',
-                    'message' => "Surcharge CPU ({$cpu}%) sur {$device->name} ({$device->ip_address}).",
-                ]);
-            }
-        }
-
-        if ($ram !== null && $ram >= 85) {
-            $recent = Alert::where('device_id', $device->id)
-                ->where('severity', 'warning')
-                ->where('message', 'like', '%RAM%')
-                ->where('created_at', '>=', now()->subMinutes(10))
-                ->exists();
-
-            if (!$recent) {
-                Alert::create([
-                    'device_id' => $device->id,
-                    'severity' => 'warning',
-                    'message' => "Saturation RAM ({$ram}%) sur {$device->name} ({$device->ip_address}).",
-                ]);
-            }
-        }
-    }
-
-    private function ping(string $ip): array
-    {
-        $escapedIp = escapeshellarg($ip);
-        $isWindows = PHP_OS_FAMILY === 'Windows';
-
-        $command = $isWindows
-            ? "ping -n 1 -w 1000 {$escapedIp}"
-            : "ping -c 1 -W 1 {$escapedIp}";
-
-        $output = [];
-        $exitCode = 1;
-        exec($command, $output, $exitCode);
-
-        if ($exitCode !== 0) {
-            return ['reachable' => false, 'latency_ms' => null];
-        }
-
-        $text = implode("\n", $output);
-
-        if (preg_match('/(?:time|temps)\s*([=<])\s*([0-9.]+)\s*ms/i', $text, $matches)) {
-            $latency = $matches[1] === '<' ? 0.5 : round((float) $matches[2], 2);
-            return ['reachable' => true, 'latency_ms' => $latency];
-        }
-
-        return ['reachable' => false, 'latency_ms' => null];
-    }
-
-    private function pollSnmp(string $ip, string $community): array
-    {
-        $result = [
-            'cpu_usage' => null,
-            'ram_usage' => null,
-            'uptime' => null,
-        ];
-
-        if (!function_exists('snmp2_get') || !function_exists('snmp2_walk')) {
-            return $result;
-        }
-
-        $timeout = 1500000;
-        $retries = 1;
-
-        // 1. Uptime (MIB-II standard)
-        $rawUptime = @snmp2_get($ip, $community, '1.3.6.1.2.1.1.3.0', $timeout, $retries);
-        if ($rawUptime === false || stripos($rawUptime, 'No Such') !== false) {
-            return $result;
-        }
-
-        if (preg_match('/\)\s*(.+)$/', $rawUptime, $m)) {
-            $result['uptime'] = trim($m[1]);
-        } else {
-            $result['uptime'] = trim(preg_replace('/^[A-Za-z0-9\-]+:\s*/', '', $rawUptime));
-        }
-
-        // 2. CPU : Linux/Windows (HOST-RESOURCES / UCD) puis Cisco (CISCO-PROCESS-MIB)
-        $cpuOids = [
-            '1.3.6.1.2.1.25.3.3.1.2',       // hrProcessorLoad
-            '1.3.6.1.4.1.9.9.109.1.1.1.1.7', // Cisco cpmCPUTotal1minRev
-            '1.3.6.1.4.1.9.9.109.1.1.1.1.6', // Cisco cpmCPUTotal5secRev
-            '1.3.6.1.4.1.9.9.109.1.1.1.1.4', // Cisco cpmCPUTotal1min
-        ];
-
-        foreach ($cpuOids as $oid) {
-            $loads = $this->extractNumbers(@snmp2_walk($ip, $community, $oid, $timeout, $retries));
-            if (count($loads) > 0) {
-                $result['cpu_usage'] = (int) round(array_sum($loads) / count($loads));
-                break;
-            }
-        }
-
-        if ($result['cpu_usage'] === null) {
-            $idleVals = $this->extractNumbers(@snmp2_get($ip, $community, '1.3.6.1.4.1.2021.11.11.0', $timeout, $retries));
-            if (count($idleVals) > 0) {
-                $result['cpu_usage'] = max(0, min(100, (int) round(100 - $idleVals[0])));
-            }
-        }
-
-        // 3. RAM : Linux/Windows (HOST-RESOURCES-MIB)
-        $storageTypes = @snmp2_real_walk($ip, $community, '1.3.6.1.2.1.25.2.3.1.2', $timeout, $retries);
-        if (is_array($storageTypes)) {
-            foreach ($storageTypes as $oid => $typeVal) {
-                if (str_contains($typeVal, '25.2.1.2') || str_contains($typeVal, 'hrStorageRam')) {
-                    if (preg_match('/\.(\d+)$/', $oid, $idxMatch)) {
-                        $idx = $idxMatch[1];
-                        $sizeVals = $this->extractNumbers(@snmp2_get($ip, $community, "1.3.6.1.2.1.25.2.3.1.5.{$idx}", $timeout, $retries));
-                        $usedVals = $this->extractNumbers(@snmp2_get($ip, $community, "1.3.6.1.2.1.25.2.3.1.6.{$idx}", $timeout, $retries));
-
-                        if (count($sizeVals) > 0 && count($usedVals) > 0 && $sizeVals[0] > 0) {
-                            $result['ram_usage'] = (int) round(($usedVals[0] / $sizeVals[0]) * 100);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 4. RAM Cisco IOS-XE / IOS (CISCO-ENHANCED-MEMPOOL-MIB puis CISCO-MEMORY-POOL-MIB)
-        if ($result['ram_usage'] === null) {
-            $ciscoMemPairs = [
-                ['1.3.6.1.4.1.9.9.221.1.1.1.1.7',  '1.3.6.1.4.1.9.9.221.1.1.1.1.8'],  // IOS-XE 32-bit
-                ['1.3.6.1.4.1.9.9.221.1.1.1.1.18', '1.3.6.1.4.1.9.9.221.1.1.1.1.20'], // IOS-XE 64-bit
-                ['1.3.6.1.4.1.9.9.48.1.1.1.5',     '1.3.6.1.4.1.9.9.48.1.1.1.6'],     // IOS classique
-            ];
-
-            foreach ($ciscoMemPairs as [$usedOid, $freeOid]) {
-                $usedList = $this->extractNumbers(@snmp2_walk($ip, $community, $usedOid, $timeout, $retries));
-                $freeList = $this->extractNumbers(@snmp2_walk($ip, $community, $freeOid, $timeout, $retries));
-
-                if (count($usedList) > 0 && count($freeList) > 0) {
-                    $totalUsed = array_sum($usedList);
-                    $totalFree = array_sum($freeList);
-                    if (($totalUsed + $totalFree) > 0) {
-                        $result['ram_usage'] = (int) round(($totalUsed / ($totalUsed + $totalFree)) * 100);
-                        break;
-                    }
-                }
-            }
-        }
-
-        return $result;
-    }
-
-    private function extractNumbers(array|string|false $raw): array
-    {
-        if ($raw === false) {
-            return [];
-        }
-
-        $items = is_array($raw) ? $raw : [$raw];
-        $numbers = [];
-
-        foreach ($items as $val) {
-            if (!is_string($val) || stripos($val, 'No Such') !== false) {
-                continue;
-            }
-            if (preg_match('/(-?\d+(?:\.\d+)?)\s*$/', trim($val), $matches)) {
-                $numbers[] = (float) $matches[1];
-            }
-        }
-
-        return $numbers;
     }
 }
