@@ -7,7 +7,7 @@ class PingProbe {
     public function process(string $ip, int $count=3): Process {
         if (!NetworkScope::allows($ip)) throw new \InvalidArgumentException('Adresse non autorisée.');
         $windows = PHP_OS_FAMILY === 'Windows';
-        $args = $windows ? ['ping','-n',(string)$count,'-w','1000',$ip] : ['ping','-n','-c',(string)$count,'-W','1',$ip];
+        $args = $windows ? ['ping','-n',(string)$count,'-w','1000',$ip] : ['ping','-c',(string)$count,'-W','1',$ip];
         if (!$windows && str_contains($ip,':')) array_splice($args,1,0,['-6']);
         if (PHP_OS_FAMILY === 'Darwin') $args[count($args)-2] = '1000';
         $p = new Process($args, null, $windows ? null : ['LC_ALL'=>'C']);

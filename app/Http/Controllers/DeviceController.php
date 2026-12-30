@@ -119,24 +119,20 @@ class DeviceController extends Controller {
         $data=$request->validate([
             'name'=>'required|string|max:100','ip_address'=>['required','ip',Rule::unique('devices')->ignore($device?->id)],
             'type'=>'required|in:router,switch,server,pc,firewall,other','site'=>'nullable|string|max:100','notes'=>'nullable|string|max:2000',
-            'snmp_enabled'=>'required|boolean','snmp_community'=>'nullable|string|max:100','poll_interval'=>'nullable|in:2,5,10,15,30,60,300',
+            'snmp_enabled'=>'required|boolean','snmp_community'=>'nullable|string|max:255','poll_interval'=>'nullable|in:2,5,10,15,30,60,300',
             'maintenance_until'=>'nullable|date','thresholds'=>'nullable|array:cpu_warning,cpu_critical,ram_warning,ram_critical,latency_warning,latency_critical,loss_warning,loss_critical,jitter_warning,jitter_critical,bandwidth_warning,bandwidth_critical',
         ]+SettingsController::thresholdRules('thresholds.',true));
         if (!NetworkScope::allows($data['ip_address'])) throw ValidationException::withMessages(['ip_address'=>'Adresse hors des réseaux autorisés (NETPULSE_ALLOWED_CIDRS).']);
         $provided=array_filter($data['thresholds']??[],fn($v)=>$v!==null && $v!=='');
         SettingsController::validateThresholdPairs(array_replace(MonitorSetting::preferences(),$provided),'thresholds.');
         $data['thresholds']=$provided;
-        if (empty($data['snmp_community'])) {
-            unset($data['snmp_community']);
-            if (!$device && $data['snmp_enabled']) throw ValidationException::withMessages(['snmp_community'=>'Indiquez la communauté SNMP ou désactivez SNMP.']);
-        }
-        if (!$data['snmp_enabled']) $data['snmp_community']=null;
+        if (!$data['snmp_enabled'] || empty($data['snmp_community'])) $data['snmp_community']=null;
         return $data;
     }
     public function store(Request $request) {
         $device=$this->configurationLock(fn()=>Device::create($this->validateDevice($request,null)));
-        PollDevice::dispatch($device->id);
-        return redirect()->route('devices.show',$device)->with('success','Équipement ajouté. Première mesure en file d’attente.');
+        PollDevice::dispatchSync($device->id);
+        return redirect()->route('devices.show',$device)->with('success','Équipement ajouté et première mesure effectuée.');
     }
     private function configurationLock(callable $callback) {
         try { return Cache::lock('netpulse:configuration', 30)->block(5,$callback); }
@@ -153,7 +149,6 @@ class DeviceController extends Controller {
             $device->refresh();
             abort_if($device->is_virtual,403);
             $data=$this->validateDevice($request,$device);
-            if ($data['snmp_enabled'] && !isset($data['snmp_community']) && !$device->snmp_community) throw ValidationException::withMessages(['snmp_community'=>'Indiquez la communauté SNMP.']);
             $identityChanged=$data['ip_address']!==$device->ip_address;
             if ($identityChanged) {
                 DB::table('device_identity_history')->insert([
@@ -181,8 +176,8 @@ class DeviceController extends Controller {
         return redirect()->route('devices.index')->with('success','Équipement supprimé.');
     }
     public function poll(Request $request,?Device $device=null) {
-        if ($device && $device->exists) PollDevice::dispatch($device->id);
-        else Device::source($request->input('source'))->chunkById(100,fn($ds)=>$ds->each(fn($d)=>PollDevice::dispatch($d->id)));
-        return back()->with('success','Supervision planifiée. Les résultats arrivent via le worker.');
+        if ($device && $device->exists) PollDevice::dispatchSync($device->id);
+        else Device::source($request->input('source'))->chunkById(100,fn($ds)=>$ds->each(fn($d)=>PollDevice::dispatchSync($d->id)));
+        return back()->with('success','Mesure effectuée immédiatement.');
     }
 }
