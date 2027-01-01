@@ -38,6 +38,26 @@ class NetPulseTest extends TestCase {
         $this->post('/logout')->assertRedirect('/login');
         $this->assertGuest();
     }
+    public function test_user_can_register_as_viewer_and_is_redirected_to_dashboard(): void {
+        $this->get('/register')->assertOk()->assertSee('Inscription');
+        $this->post('/register', [
+            'name' => 'Nouveau Visiteur',
+            'email' => 'visiteur@netpulse.local',
+            'password' => 'secret1234',
+            'password_confirmation' => 'secret1234',
+        ])->assertRedirect('/');
+        $user = User::where('email', 'visiteur@netpulse.local')->firstOrFail();
+        $this->assertSame('viewer', $user->role);
+        $this->assertAuthenticatedAs($user);
+    }
+    public function test_login_without_account_shows_link_to_register(): void {
+        $this->followingRedirects()
+            ->from('/login')
+            ->post('/login', ['email' => 'inconnu@netpulse.local', 'password' => 'secret1234'])
+            ->assertOk()
+            ->assertSee('Aucun compte')
+            ->assertSee(route('register', ['email' => 'inconnu@netpulse.local']), false);
+    }
     public function test_viewer_can_read_but_not_change_equipment(): void {
         $d=$this->device();
         $this->actingAs($this->user('viewer'))->get('/')->assertOk()->assertSee('Vue d’ensemble');
